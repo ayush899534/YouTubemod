@@ -1,97 +1,98 @@
-name: Build TizenTube Standalone and Release
+name: Build TizenTube Full TV APK
 
+# Standalone: needs nothing else in your repo.
+# 1. Clones reisxd/TizenTube (pinned commit, GPL-3.0) and builds its real userscript
+#    (ad block, SponsorBlock, DeArrow, speed control, queue, mini-player, settings, ...)
+# 2. Wraps it in a tiny Android TV WebView app that loads the ORIGINAL youtube.com/tv UI.
+# 3. Signs and uploads the APK.
 
 on:
+  workflow_dispatch:
+    inputs:
+      tizentube_ref:
+        description: 'TizenTube commit / branch / tag to build (default = the version reviewed)'
+        required: false
+        default: 'f99945a'
   push:
     tags:
-      - 'v*.*.*'
+      - 'v*'
+
+permissions:
+  contents: write
+
+env:
+  TIZENTUBE_REF: ${{ inputs.tizentube_ref || 'f99945a' }}
 
 jobs:
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 40
     steps:
-      - name: Clone repo with full history and tags
-        uses: actions/checkout@v4
+      - name: Clone TizenTube (pinned)
+        run: |
+          git clone https://github.com/reisxd/TizenTube.git "$GITHUB_WORKSPACE/tizentube"
+          cd "$GITHUB_WORKSPACE/tizentube"
+          git checkout "$TIZENTUBE_REF"
+          echo "Building TizenTube at: $(git rev-parse HEAD)"
+
+      - name: Set up Node 20
+        uses: actions/setup-node@v4
         with:
-          fetch-depth: 0 # fetch full history for tags
-          fetch-tags: true
-      
-      - name: Fetch tags (safety)
-        run: |
-          git fetch --tags --force --prune
-      - name: Determine release tag
-        id: version
-        run: |
-          TAG=$(git describe --tags --abbrev=0 2>/dev/null || true)
-          if [ -z "$TAG" ]; then
-            echo "No tags found; deriving from config.xml or fallback"
-            if [ -f standalone/config.xml ]; then
-              # Extract version from config.xml's version attribute
-              CFG_VER=$(sed -n 's/.*version="\([^"]*\)".*/\1/p' standalone/config.xml | head -n1)
-              if [ -n "$CFG_VER" ]; then
-                TAG=v$CFG_VER
-              else
-                TAG=v0.0.0-${GITHUB_SHA:0:7}
-              fi
-            else
-              TAG=v0.0.0-${GITHUB_SHA:0:7}
-            fi
-          fi
-          echo "RELEASE_VERSION=$TAG" >> $GITHUB_ENV
+          node-version: '20'
 
-      - name: Install modules, transpile service and build service for DIAL
-        working-directory: service
+      - name: Build TizenTube userscript
+        working-directory: tizentube/mods
         run: |
-          npm install
-          npx rollup -c rollup.config.js
-
-      - name: Install modules, transpile service and build service
-        working-directory: standalone/service
-        run: |
-          npm install
-          npm install -g @vercel/ncc https://github.com/reisxd/tizen.js/tarball/main
+          npm ci --no-audit --no-fund || npm install --no-audit --no-fund
           npm run build
+          ls -l ../dist/userScript.js
+          test "$(wc -c < ../dist/userScript.js)" -gt 100000
 
-      - name: Prepare Tizen Certificate
-        run: |
-          echo "${{ secrets.TIZEN_AUTHOR_KEY }}" | base64 -d > "${GITHUB_WORKSPACE}/TizenTube-author.p12"
-
-      - name: Build TizenTube Cobalt
-        working-directory: standalone
-        run: |
-          mkdir release
-          tizenjs build . -t wgt -o release/TizenTubeCobalt.wgt --author "${GITHUB_WORKSPACE}/TizenTube-author.p12" --authorPwd '${{ secrets.TIZEN_AUTHOR_KEY_PW }}' -p public --ignore node_modules,/.*\.wgt$/,/userwidget/,/release/
-
-      - name: Change config.xml to use http://tizentube:8101 as the proxy server for Cobalt
-        working-directory: standalone/service
-        run: |
-          node build-service.js set-cobalt-proxy
-
-      - name: Build TizenTube Cobalt with http://tizentube:8101 as the proxy server
-        working-directory: standalone
-        run: |
-          tizenjs build . -t wgt -o release/TizenTubeCobaltTizenTubeProxyAddress.wgt --author "${GITHUB_WORKSPACE}/TizenTube-author.p12" --authorPwd '${{ secrets.TIZEN_AUTHOR_KEY_PW }}' -p public --ignore node_modules,/.*\.wgt$/,/userwidget/,/release/
-
-      - name: Remove Cobalt flags from config.xml for Old Tizen build
-        working-directory: standalone/service
-        run: |
-          node build-service.js remove-cobalt-flags
-
-      - name: Build TizenTube For Old Tizen (without Cobalt)
-        working-directory: standalone
-        run: |
-          tizenjs build . -t wgt -o release/TizenTubeOld.wgt --author "${GITHUB_WORKSPACE}/TizenTube-author.p12" --authorPwd '${{ secrets.TIZEN_AUTHOR_KEY_PW }}' -p public --ignore node_modules,/.*\.wgt$/,/userwidget/,/release/
-
-      - name: Upload TizenTube package artifact for Old Tizen
-        uses: actions/upload-artifact@v4
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
         with:
-            name: app-${{ github.sha }}
-            path: standalone/release/*
-      
-      - name: Release TizenTube Build Results
-        uses: softprops/action-gh-release@v1
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
         with:
-          tag_name: ${{ env.RELEASE_VERSION }}
-          target_commitish: ${{ github.sha }}
-          files: |
-            standalone/release/*
+          gradle-version: '8.9'
+
+      - name: Accept Android SDK licenses
+        run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+
+      - name: Generate Android project
+        run: |
+          P="$GITHUB_WORKSPACE/_android"
+          J="$P/app/src/main/java/com/local/ytadblock/tv"
+          BUNDLE="$GITHUB_WORKSPACE/tizentube/dist/userScript.js"
+          mkdir -p "$J" "$P/app/src/main/assets" "$P/app/src/main/res/drawable"
+
+          cat > "$P/settings.gradle" <<'EOF'
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = "YtAdBlockTv"
+          include ':app'
+          EOF
+
+          cat > "$P/build.gradle" <<'EOF'
+          plugins {
+              id 'com.android.application' version '8.5.2' apply false
+          }
+          EOF
+
+          cat > "$P/gradle.properties" <<'EOF'
+          org.gradle.jvmargs=-Xmx3g -Dfile.encoding=UTF-8
+          android.useAndroidX=true
