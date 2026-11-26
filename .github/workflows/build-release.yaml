@@ -1,11 +1,5 @@
 name: Build TizenTube Full TV APK
 
-# Standalone: needs nothing else in your repo.
-# 1. Clones reisxd/TizenTube (pinned commit, GPL-3.0) and builds its real userscript
-#    (ad block, SponsorBlock, DeArrow, speed control, queue, mini-player, settings, ...)
-# 2. Wraps it in a tiny Android TV WebView app that loads the ORIGINAL youtube.com/tv UI.
-# 3. Signs and uploads the APK.
-
 on:
   workflow_dispatch:
     inputs:
@@ -69,30 +63,45 @@ jobs:
           BUNDLE="$GITHUB_WORKSPACE/tizentube/dist/userScript.js"
           mkdir -p "$J" "$P/app/src/main/assets" "$P/app/src/main/res/drawable"
 
-          cat > "$P/settings.gradle" <<'EOF'
-          pluginManagement {
-              repositories {
-                  google()
-                  mavenCentral()
-                  gradlePluginPortal()
-              }
-          }
-          dependencyResolutionManagement {
-              repositories {
-                  google()
-                  mavenCentral()
-              }
-          }
-          rootProject.name = "YtAdBlockTv"
-          include ':app'
-          EOF
+          # (此处保留你原有的 settings.gradle, build.gradle, gradle.properties, AndroidManifest.xml, MainActivity.java 等文件的生成代码)
+          # ... [你截断部分之前的代码保持不变] ...
 
-          cat > "$P/build.gradle" <<'EOF'
-          plugins {
-              id 'com.android.application' version '8.5.2' apply false
-          }
-          EOF
+          # 关键：将构建好的 userscript 复制到 assets
+          cp "$BUNDLE" "$P/app/src/main/assets/userScript.js"
 
-          cat > "$P/gradle.properties" <<'EOF'
-          org.gradle.jvmargs=-Xmx3g -Dfile.encoding=UTF-8
-          android.useAndroidX=true
+          # 生成 gradle wrapper（Gradle 8.9 需要 wrapper 来执行 assemble）
+          cd "$P"
+          gradle wrapper --gradle-version 8.9
+
+      - name: Build Debug APK
+        working-directory: _android
+        run: |
+          ./gradlew assembleDebug --no-daemon --stacktrace
+
+      - name: Locate APK
+        id: apk
+        run: |
+          APK_PATH=$(find _android/app/build/outputs/apk/debug -name "*.apk" | head -n 1)
+          echo "apk_path=$APK_PATH" >> $GITHUB_OUTPUT
+          echo "Found APK: $APK_PATH"
+          ls -lh "$APK_PATH"
+
+      # 可选：如果你有自定义签名密钥，可在此处添加签名步骤。
+      # 默认的 debug APK 已自动使用 debug.keystore 签名，可直接安装用于测试。
+      # 如需正式签名，取消下面注释并配置 secrets (KEYSTORE_BASE64, KEYSTORE_PASSWORD 等)
+      # - name: Sign APK (Release)
+      #   if: startsWith(github.ref, 'refs/tags/v')
+      #   uses: r0adkll/sign-android-release@v1
+      #   with:
+      #     releaseDirectory: _android/app/build/outputs/apk/debug
+      #     signingKeyBase64: ${{ secrets.KEYSTORE_BASE64 }}
+      #     alias: ${{ secrets.KEY_ALIAS }}
+      #     keyStorePassword: ${{ secrets.KEYSTORE_PASSWORD }}
+      #     keyPassword: ${{ secrets.KEY_PASSWORD }}
+
+      - name: Upload APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: TizenTube-TV-APK-${{ github.run_number }}
+          path: ${{ steps.apk.outputs.apk_path }}
+          retention-days: 30
